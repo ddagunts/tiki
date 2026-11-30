@@ -83,6 +83,26 @@ class Session(val key: ByteArray) {
         }
     }
 
+    /**
+     * HMAC tag the vehicle attaches to a `SessionInfo` reply (`signature_data.session_info_tag`).
+     * Mirrors `NativeSession.SessionInfoHMAC` in vehicle-command:
+     *
+     *   HMAC(subkey("session info"),
+     *        SIGNATURE_TYPE=HMAC ‖ PERSONALIZATION=vin ‖ CHALLENGE=challenge ‖ TAG_END ‖ encodedInfo)
+     *
+     * where `challenge` is the UUID of the request the reply answers.
+     */
+    fun sessionInfoHmac(vin: ByteArray, challenge: ByteArray, encodedInfo: ByteArray): ByteArray =
+        Metadata.hmac(newHmac(LABEL_SESSION_INFO))
+            .addByte(Metadata.Tag.SIGNATURE_TYPE, SIGNATURE_TYPE_HMAC)
+            .add(Metadata.Tag.PERSONALIZATION, vin)
+            .add(Metadata.Tag.CHALLENGE, challenge)
+            .checksum(encodedInfo)
+
+    /** Constant-time check of a `SessionInfo` tag against [sessionInfoHmac]. */
+    fun verifySessionInfo(vin: ByteArray, challenge: ByteArray, encodedInfo: ByteArray, tag: ByteArray): Boolean =
+        tag.isNotEmpty() && MessageDigest.isEqual(sessionInfoHmac(vin, challenge, encodedInfo), tag)
+
     data class EncryptedFrame(val nonce: ByteArray, val ciphertext: ByteArray, val tag: ByteArray) {
         override fun equals(other: Any?): Boolean =
             other is EncryptedFrame &&
@@ -100,6 +120,9 @@ class Session(val key: ByteArray) {
         const val TAG_BITS = 128
         const val TAG_BYTES = TAG_BITS / 8
         private const val HMAC_SHA256 = "HmacSHA256"
+        private const val LABEL_SESSION_INFO = "session info"
+        /** `Signatures.SignatureType.SIGNATURE_TYPE_HMAC`; the crypto module doesn't depend on :core:proto. */
+        private const val SIGNATURE_TYPE_HMAC = 6
 
         /** Derive K from the 32-byte X coordinate of the ECDH shared secret. */
         fun fromSharedSecret(sharedX: ByteArray): Session {

@@ -154,30 +154,56 @@ The headline guarantees are easy to verify from this repo and from the manifest:
 
 ### No internet, no cloud
 
-The default runtime ask is **Nearby devices** — the single Android 12+ permission prompt
-that covers Bluetooth scanning and Bluetooth connecting. If you turn on Proximity unlock,
+The default runtime asks are **Nearby devices** (Bluetooth scanning and connecting) and
+**precise Location**. TKey never reads your location. It needs the permission because every
+Tesla advertises an iBeacon, and Android hides iBeacon advertisements from Bluetooth scans
+by apps that don't hold location (see [Why location?](#why-location)). If you turn on Proximity unlock,
 TKey additionally requests the **Notifications** permission so the foreground-service
 notification can be shown. That is the entire runtime surface.
 
 The full manifest ([`AndroidManifest.xml`](app/src/main/AndroidManifest.xml)) is:
 
 ```xml
-<uses-permission android:name="android.permission.BLUETOOTH_SCAN"
-                 android:usesPermissionFlags="neverForLocation" />
+<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
 <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
 <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
 <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 <uses-permission android:name="android.permission.NFC" />
 ```
 
 The two Bluetooth entries are grouped under the user-facing "Nearby devices" toggle in
-Android Settings. The three foreground-service entries are only exercised when Proximity
-unlock is enabled for at least one car — the service stops itself the moment no car has
-the feature on. `NFC` is a normal (install-time) permission with no runtime prompt;
-it's needed for Host Card Emulation when you opt into phone-as-keycard. Notably absent:
-**no** `INTERNET`, **no** location of any kind, **no** phone state, **no** contacts,
-**no** storage, **no** wake lock, **no** boot-completed.
+Android Settings; the two location entries are the "Location" prompt (Android requires
+coarse to be requested alongside fine). The foreground-service entries are only exercised
+when Proximity unlock is enabled for at least one car — the service stops itself the
+moment no car has the feature on. `NFC` is a normal (install-time) permission with no
+runtime prompt; it's needed for Host Card Emulation when you opt into phone-as-keycard.
+Notably absent: **no** `INTERNET`, **no** background location, **no** phone state,
+**no** contacts, **no** storage, **no** wake lock, **no** boot-completed.
+
+### Why location?
+
+TKey finds the car with Android's Bluetooth LE scanner. Every Tesla's advertisement
+includes an iBeacon (proximity UUID `74278bda-b644-4520-8f0c-720eaf059935`), and since
+Android 12 the LE scanner silently drops iBeacon and Eddystone advertisements for apps
+that declare `BLUETOOTH_SCAN` with `neverForLocation`. That's the AOSP location denylist,
+not an OEM quirk. Holding precise location is the only way to see the car with the LE
+scanner, which in turn gives proximity a continuous signal-strength reading instead of one
+sample per ~12 s classic discovery pass.
+
+What that means in practice:
+
+- TKey never calls a location API and never reads, stores, or transmits a location. With
+  no `INTERNET` permission it couldn't send one anywhere anyway.
+- Android's system **Location** toggle must be on for scans to return results. If it's off,
+  the app and the proximity notification say so.
+- While scanning, Android shows its usual location-in-use indicator.
+- The proximity service runs as a `connectedDevice|location` foreground service so scans
+  keep working with the app in the background. Background location ("Allow all the time")
+  is **not** requested.
 
 Because there is no `INTERNET` permission, the app cannot open a socket, fetch a URL,
 ping a server, or post telemetry. This is enforced by Android itself, not by app code —
@@ -254,9 +280,10 @@ TKey is meant to be cheap to leave running:
   you press a button (or when the proximity service is firing an RKE command).
 - **Auto-reconnect uses exponential backoff** (1s → 2s → 5s → 15s → 30s) so a car that's
   driven away doesn't cause the radio to hammer.
-- **No location.** The `BLUETOOTH_SCAN` permission is declared with
-  `usesPermissionFlags="neverForLocation"`, so Android does not surface a "TKey is using
-  your location" indicator and does not gate the scan on location services.
+- **Filtered, duty-cycled LE scans.** The proximity service uses Android's *balanced*
+  scan mode with hardware filters for Tesla beacons, so the radio is only listening part
+  of the time and the app is only woken for Teslas. The foreground "find my car" scan uses
+  low-latency mode and stops as soon as the car is found.
 
 The realistic battery impact on a modern Pixel/Galaxy with the app open and a car nearby
 is in the same range as having Bluetooth audio paired but idle — a small fraction of a
@@ -301,12 +328,14 @@ misbehaving on a particular phone or in a particular garage.
 
 ## Building from source
 
-Pinned to Android Studio Panda Patch 4 / AGP 9.2.1 / Kotlin 2.2.20 / Gradle 9.5.1
-(via the checked-in wrapper). Build with the JBR that ships with Studio:
+Pinned to Android Studio Rabbit 2 Patch 3 / AGP 9.5.3 / Kotlin 2.4.21 / Gradle 9.9.3
+(via the checked-in wrapper), compileSdk 37.2. Studio's bundled JBR (JDK 25) runs Gradle;
+the modules compile with a JDK 21 toolchain, which Gradle picks up from the system
+(e.g. `apt install openjdk-21-jdk`). AGP downloads the SDK platform on first build.
 
 ```bash
-JAVA_HOME=$HOME/Downloads/android-studio-panda4-patch1-linux/android-studio/jbr \
-  ./gradlew :app:assembleDebug --console=plain
+JAVA_HOME=$HOME/Downloads/android-studio-rabbit2-patch3-linux/android-studio/jbr \
+  ./gradlew :app:assembleDebug testDebugUnitTest --console=plain
 ```
 
 Install on a device with Bluetooth LE (`api 31+`):
@@ -355,22 +384,22 @@ tkey/
 
 ## Permissions reference
 
-TKey requests at most **two** runtime permissions: one is always needed, the other is
-only requested if you opt into Proximity unlock.
+TKey requests at most **three** runtime permission prompts: two are always needed, the
+third is only requested if you opt into Proximity unlock.
 
 | Android user-facing prompt | Manifest entries | Why | When asked |
 |---|---|---|---|
-| **Nearby devices** | `BLUETOOTH_SCAN` (with `neverForLocation`), `BLUETOOTH_CONNECT` | Discover the car's BLE beacon and open a GATT link to it | First time you tap a saved car |
-| **Notifications** | `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CONNECTED_DEVICE` | Show the persistent "TKey proximity" notification while the proximity service is running | First time you turn Proximity unlock on for a car (Android 13+) |
+| **Nearby devices** | `BLUETOOTH_SCAN`, `BLUETOOTH_CONNECT` | Discover the car's BLE beacon and open a GATT link to it | First time you tap a saved car |
+| **Location (precise)** | `ACCESS_FINE_LOCATION`, `ACCESS_COARSE_LOCATION` | Android only delivers Tesla's iBeacon-carrying advertisements to apps holding location ([why](#why-location)). Never used to read a location. | First time you tap a saved car |
+| **Notifications** | `POST_NOTIFICATIONS`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_CONNECTED_DEVICE`, `FOREGROUND_SERVICE_LOCATION` | Show the persistent "TKey proximity" notification while the proximity service is running | First time you turn Proximity unlock on for a car (Android 13+) |
 
-The three foreground-service permissions in row 2 are install-time on the manifest, but
+The foreground-service permissions in the last row are install-time on the manifest, but
 the service itself only runs when at least one car has Proximity unlock turned on. With
 the feature off, no service runs and no notification appears.
 
 Concretely, TKey does **not** ask for and the manifest does **not** declare any of:
 
-`INTERNET` · `ACCESS_FINE_LOCATION` · `ACCESS_COARSE_LOCATION` ·
-`ACCESS_BACKGROUND_LOCATION` · `READ_PHONE_STATE` · `WAKE_LOCK` ·
+`INTERNET` · `ACCESS_BACKGROUND_LOCATION` · `READ_PHONE_STATE` · `WAKE_LOCK` ·
 `RECEIVE_BOOT_COMPLETED` · `CAMERA` · `READ_CONTACTS` ·
 `READ_EXTERNAL_STORAGE` · `WRITE_EXTERNAL_STORAGE`.
 
@@ -383,9 +412,9 @@ You can verify all of the above yourself by inspecting the installed APK with
 - Tested against current Model 3 / Y / S / X / Cybertruck firmware.
 - If the app says **SCANNING** for more than a few seconds, briefly tap a door handle
   to nudge the BLE radio — most stalls clear up immediately after that.
-- Some phones' BLE scanners silently drop short-name-only Tesla advertisements through
-  `BluetoothLeScanner.startScan`. TKey works around this on affected devices by falling
-  back to `BluetoothAdapter.startDiscovery`.
+- If the app is stuck on **SCANNING** with a reason about location, check that TKey has
+  *precise* location (not approximate) and that the system Location toggle is on. Android
+  delivers no BLE scan results to TKey otherwise.
 - StrongBox-backed keys may be slightly slower on the first ECDH of a session (one-time
   hardware initialization cost). This is invisible above the BLE round-trip jitter.
 

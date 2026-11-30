@@ -19,7 +19,7 @@ import kotlinx.coroutines.flow.update
  */
 object ProximityRegistry {
 
-    enum class ServiceState { Stopped, Scanning, Commanding, Idle, WaitingForBluetooth }
+    enum class ServiceState { Stopped, Scanning, Commanding, Idle, WaitingForBluetooth, LocationUnavailable }
 
     /**
      * Latest per-VIN snapshot of the FSM. [lastAction] / [lastActionMs] are sticky so the
@@ -61,6 +61,7 @@ object ProximityRegistry {
         _configs.value = cfgs
         _favoriteVin.value = store.favoriteProximityVin()
         val intent = Intent(ctx, ProximityService::class.java)
+            .putExtra(ProximityService.EXTRA_FROM_UI, true)
         if (cfgs.isNotEmpty()) {
             ContextCompat.startForegroundService(ctx, intent)
         } else {

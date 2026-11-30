@@ -8,12 +8,12 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -51,6 +51,13 @@ private const val RETRY_DELAY_MS = 400L
  * forever and every later command (including recovery pings) would hang silently.
  */
 private const val WRITE_ACK_TIMEOUT_MS = 5_000L
+/** Pseudo-status handed to a pending write when the link drops under it. */
+private const val STATUS_LINK_LOST = -1
+/**
+ * Upper bound on an inbound frame's declared length. The car keeps messages to ~1 KB
+ * (see [MAX_MESSAGE_SIZE]); this is a generous ceiling to detect a desynchronized stream.
+ */
+private const val MAX_INBOUND_MESSAGE_SIZE = 4096
 /** Generic GATT error from the Android stack — transient on first contact, retry. */
 private const val GATT_ERROR_133 = 133
 
@@ -81,7 +88,7 @@ class CarConnection(
     val state: StateFlow<State> = _state.asStateFlow()
 
     /** Full reassembled messages from the vehicle. */
-    private val _incoming = MutableSharedFlow<ByteArray>(extraBufferCapacity = 64)
+    private val _incoming = MutableSharedFlow<ByteArray>(extraBufferCapacity = 256)
     val incoming: SharedFlow<ByteArray> = _incoming.asSharedFlow()
 
     private var gatt: BluetoothGatt? = null
@@ -151,7 +158,10 @@ class CarConnection(
                 val chunk = framed.copyOfRange(off, end)
                 val ack = CompletableDeferred<Int>()
                 writeAck = ack
-                writeChunk(g, tx, chunk)
+                if (!writeChunk(g, tx, chunk)) {
+                    writeAck = null
+                    error("BLE write rejected by stack at offset $off/${framed.size}")
+                }
                 val status = withTimeoutOrNull(WRITE_ACK_TIMEOUT_MS) { ack.await() }
                     ?: error("BLE write ack timeout at offset $off/${framed.size} — link presumed dead")
                 if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -164,15 +174,19 @@ class CarConnection(
 
     @SuppressLint("MissingPermission", "NewApi")
     @Suppress("DEPRECATION")
-    private fun writeChunk(g: BluetoothGatt, char: BluetoothGattCharacteristic, bytes: ByteArray) {
+    /**
+     * Queue one chunk. Returns false if the stack refused it outright (e.g. busy or
+     * disconnected) — in that case no onCharacteristicWrite will follow.
+     */
+    private fun writeChunk(g: BluetoothGatt, char: BluetoothGattCharacteristic, bytes: ByteArray): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeCharacteristic(char, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
+            g.writeCharacteristic(char, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
+                BluetoothStatusCodes.SUCCESS
         } else {
             char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             char.value = bytes
             g.writeCharacteristic(char)
         }
-    }
 
     private val callback = object : BluetoothGattCallback() {
 
@@ -186,6 +200,10 @@ class CarConnection(
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     runCatching { g.close() }
+                    // A write in flight will never be acked now; fail it immediately rather
+                    // than holding writeMutex until WRITE_ACK_TIMEOUT_MS.
+                    writeAck?.complete(STATUS_LINK_LOST)
+                    writeAck = null
                     if (status == GATT_ERROR_133 && retriesLeft > 0) {
                         retriesLeft--
                         Log.w(TAG, "Got status 133, retrying connect in ${RETRY_DELAY_MS}ms (left=$retriesLeft)")
@@ -281,15 +299,22 @@ class CarConnection(
             val buf = inboundBuffer.toByteArray()
             if (buf.size < 2) return
             val length = ((buf[0].toInt() and 0xff) shl 8) or (buf[1].toInt() and 0xff)
+            if (length > MAX_INBOUND_MESSAGE_SIZE) {
+                // Desynchronized stream (or a garbage frame): we'd otherwise wait forever for
+                // tens of KB that will never come and drop every message after it.
+                Log.w(TAG, "RX frame length $length exceeds $MAX_INBOUND_MESSAGE_SIZE; discarding buffer")
+                inboundBuffer.reset()
+                return
+            }
             if (buf.size < 2 + length) return
             val message = buf.copyOfRange(2, 2 + length)
             val rest = buf.copyOfRange(2 + length, buf.size)
             inboundBuffer.reset()
             inboundBuffer.write(rest)
             Log.i(TAG, "RX message len=$length")
-            scope.launch(Dispatchers.Default) {
-                _incoming.emit(message)
-            }
+            // Emit inline: GATT callbacks arrive in order on one binder thread, and launching
+            // a coroutine per message let them reach collectors out of order.
+            if (!_incoming.tryEmit(message)) Log.w(TAG, "RX buffer full; dropped message len=$length")
         }
     }
 

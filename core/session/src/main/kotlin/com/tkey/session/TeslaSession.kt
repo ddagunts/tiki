@@ -1,5 +1,6 @@
 package com.tkey.session
 
+import android.os.SystemClock
 import android.util.Log
 import com.google.protobuf.ByteString
 import com.tesla.generated.carserver.common.Common
@@ -13,13 +14,16 @@ import com.tkey.ble.CarConnection
 import com.tkey.crypto.Identity
 import com.tkey.crypto.Metadata
 import com.tkey.crypto.Session
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -49,20 +53,54 @@ class TeslaSession(
      * user's choice takes effect immediately, without tearing down the link.
      */
     private val commandTimeoutSecProvider: () -> Int = { 0 },
+    /**
+     * Monotonic clock used to extrapolate the vehicle clock between handshakes. Must not be
+     * wall-clock time: an NTP correction or manual clock change between the handshake and a
+     * command would otherwise skew `expires_at` and the car would reject the command.
+     */
+    private val elapsedRealtimeMs: () -> Long = SystemClock::elapsedRealtime,
 ) {
 
-    /** State cached after a successful session_info handshake with a specific domain. */
-    private data class DomainState(
+    /**
+     * State cached after a successful session_info handshake with a specific domain.
+     * Every read and write goes through [stateLock]: handshakes land on the inbound
+     * coroutine while commands are signed on the caller's thread.
+     */
+    private class DomainState(
         val session: Session,
         val epoch: ByteArray,
         var counter: Int,
-        /** Vehicle clock at the moment we observed the SessionInfo. */
+        /** Vehicle clock (seconds) at the moment we observed the SessionInfo. */
         val clockAtHandshake: Long,
-        /** System.currentTimeMillis() at the moment we observed the SessionInfo. */
-        val realTimeAtHandshake: Long,
+        /** [elapsedRealtimeMs] at the moment we observed the SessionInfo. */
+        val elapsedAtHandshake: Long,
     )
 
-    private val domainStates = mutableMapOf<UniversalMessage.Domain, DomainState>()
+    /** Values a command signer needs, captured atomically with its counter increment. */
+    private class SigningSnapshot(val session: Session, val epoch: ByteArray, val counter: Int, val expiresAt: Int)
+
+    private val stateLock = Any()
+    private val domainStates = HashMap<UniversalMessage.Domain, DomainState>()
+
+    /**
+     * Every request we sent recently, keyed by the random routing address we sent it from.
+     * Replies come back addressed to that routing address; VCSEC usually leaves
+     * `request_uuid` empty (protocol.md, "uuid"), so the address is the reliable way to pair
+     * a reply with its request.
+     *
+     * A SessionInfo reply is accepted only if it answers one of these, within
+     * [REQUEST_TTL_MS], from the domain we asked, and its HMAC tag verifies against the
+     * request's UUID. That mirrors vehicle-command's dispatcher, which drops unsolicited,
+     * late, or untagged session info.
+     */
+    private class SentRequest(
+        val domain: UniversalMessage.Domain,
+        val uuid: ByteString,
+        /** Explicit `SessionInfoRequest.challenge` we sent, if any. */
+        val challenge: ByteArray?,
+        val sentAtMs: Long,
+    )
+    private val sentByAddress = ConcurrentHashMap<ByteString, SentRequest>()
 
     /**
      * Serializes the counter-increment + wire-send pair so two concurrent command
@@ -88,7 +126,6 @@ class TeslaSession(
 
     private val scope = CoroutineScope(SupervisorJob())
     private val rng = SecureRandom()
-    private val sessions = mutableMapOf<UniversalMessage.Domain, Session>()
 
     private val _status = MutableStateFlow<Status>(Status.Idle)
     val status: StateFlow<Status> = _status.asStateFlow()
@@ -101,8 +138,22 @@ class TeslaSession(
         data object Success : Enrollment()
         data class Failed(val reason: String) : Enrollment()
     }
+    /** Enrollment of this phone's BLE key ([requestEnrollment]). */
     private val _enrollment = MutableStateFlow<Enrollment>(Enrollment.Idle)
     val enrollment: StateFlow<Enrollment> = _enrollment.asStateFlow()
+
+    /**
+     * Enrollment of the phone-as-keycard NFC key ([requestKeycardEnrollment]). Kept apart from
+     * [enrollment] so a keycard success is never mistaken for the BLE key being whitelisted.
+     */
+    private val _keycardEnrollment = MutableStateFlow<Enrollment>(Enrollment.Idle)
+    val keycardEnrollment: StateFlow<Enrollment> = _keycardEnrollment.asStateFlow()
+
+    /**
+     * Which flow the next WhitelistOperationStatus belongs to. VCSEC's status reply doesn't say
+     * which key it's about, and only one whitelist-add is in flight at a time.
+     */
+    @Volatile private var pendingEnrollment: MutableStateFlow<Enrollment>? = null
 
     /** Latest VehicleStatus pushed by VCSEC (either auto-broadcast or in response to GET_STATUS). */
     private val _vehicleStatus = MutableStateFlow<VehicleStatusSnapshot?>(null)
@@ -117,7 +168,13 @@ class TeslaSession(
      * stores the AES-GCM authentication tag we used on the request — needed to compute
      * the AAD for the response decryption.
      */
-    private data class PendingRequest(val tag: ByteArray, val label: String, val sentAtMs: Long)
+    private class PendingRequest(
+        val tag: ByteArray,
+        val label: String,
+        val sentAtMs: Long,
+        /** Completed true when the car acknowledges, false on a fault or timeout. */
+        val reply: CompletableDeferred<Boolean> = CompletableDeferred(),
+    )
     // Concurrent: written by send coroutines, removed by handleIncoming on the internal scope.
     private val pendingByUuid = ConcurrentHashMap<ByteString, PendingRequest>()
 
@@ -133,14 +190,19 @@ class TeslaSession(
 
     fun stop() {
         scope.cancel()
+        // Nothing will answer these now; don't leave callers awaiting a reply hanging.
+        pendingByUuid.values.forEach { it.reply.complete(false) }
+        pendingByUuid.clear()
     }
 
-    /** Look up the derived session for a domain. Null until handshake completes. */
-    fun sessionFor(domain: UniversalMessage.Domain): Session? = sessions[domain]
-
     /** True after we've done a successful session_info handshake for [domain]. */
-    fun isReady(domain: UniversalMessage.Domain): Boolean = domainStates.containsKey(domain)
+    fun isReady(domain: UniversalMessage.Domain): Boolean = synchronized(stateLock) { domainStates.containsKey(domain) }
 
+    /**
+     * Lock/unlock/wake and the closure commands return once the command is on the wire. The
+     * returned [Deferred] completes true when VCSEC acknowledges it, false on a fault or when
+     * the command watchdog gives up. Callers that don't care can ignore it.
+     */
     suspend fun lock() = sendVcsecSigned(
         Vcsec.UnsignedMessage.newBuilder().setRKEAction(Vcsec.RKEAction_E.RKE_ACTION_LOCK).build(),
         label = "RKE_LOCK",
@@ -166,10 +228,10 @@ class TeslaSession(
     suspend fun openChargePort() = sendClosure(label = "CHARGE_PORT_OPEN") { setChargePort(Vcsec.ClosureMoveType_E.CLOSURE_MOVE_TYPE_OPEN) }
     suspend fun closeChargePort() = sendClosure(label = "CHARGE_PORT_CLOSE") { setChargePort(Vcsec.ClosureMoveType_E.CLOSURE_MOVE_TYPE_CLOSE) }
 
-    private suspend fun sendClosure(label: String, build: Vcsec.ClosureMoveRequest.Builder.() -> Unit) {
+    private suspend fun sendClosure(label: String, build: Vcsec.ClosureMoveRequest.Builder.() -> Unit): Deferred<Boolean> {
         val req = Vcsec.ClosureMoveRequest.newBuilder().apply(build).build()
         val unsigned = Vcsec.UnsignedMessage.newBuilder().setClosureMoveRequest(req).build()
-        sendVcsecSigned(unsigned, label = label)
+        return sendVcsecSigned(unsigned, label = label)
     }
 
     // -- Infotainment domain ------------------------------------------------------------
@@ -560,12 +622,10 @@ class TeslaSession(
         label: String,
         encryptResponse: Boolean,
     ) = sendMutex.withLock {
-        val state = domainStates[UniversalMessage.Domain.DOMAIN_INFOTAINMENT]
+        val state = nextSigning(UniversalMessage.Domain.DOMAIN_INFOTAINMENT)
             ?: error("Infotainment session not yet established — call requestSessionInfo(DOMAIN_INFOTAINMENT) first")
-
-        state.counter += 1
         val counter = state.counter
-        val expiresAt = vehicleClockNow(state) + COMMAND_EXPIRY_SEC
+        val expiresAt = state.expiresAt
         // Tesla's "Flags" enum gives bit *positions*: FLAG_ENCRYPT_RESPONSE=1 → bit 1 → mask 0b10.
         val flags = if (encryptResponse) 1 shl UniversalMessage.Flags.FLAG_ENCRYPT_RESPONSE_VALUE else 0
 
@@ -599,22 +659,12 @@ class TeslaSession(
             )
             .build()
 
-        val uuidBytes = randomBytes(16)
-        val uuid = ByteString.copyFrom(uuidBytes)
-        val msgBuilder = UniversalMessage.RoutableMessage.newBuilder()
-            .setToDestination(
-                UniversalMessage.Destination.newBuilder().setDomain(UniversalMessage.Domain.DOMAIN_INFOTAINMENT)
-            )
-            .setFromDestination(
-                UniversalMessage.Destination.newBuilder()
-                    .setRoutingAddress(ByteString.copyFrom(randomBytes(16)))
-            )
+        val msgBuilder = newRoutable(UniversalMessage.Domain.DOMAIN_INFOTAINMENT)
             .setProtobufMessageAsBytes(ByteString.copyFrom(frame.ciphertext))
             .setSignatureData(sigData)
-            .setUuid(uuid)
         if (flags != 0) msgBuilder.flags = flags
 
-        pendingByUuid[uuid] = PendingRequest(frame.tag, label, System.currentTimeMillis())
+        trackPending(msgBuilder.uuid, PendingRequest(frame.tag, label, elapsedRealtimeMs()))
 
         val bytes = msgBuilder.build().toByteArray()
         Log.i(TAG, "TX infotainment $label counter=$counter flags=$flags bytes=${bytes.size}")
@@ -624,14 +674,13 @@ class TeslaSession(
     private suspend fun sendVcsecSigned(
         unsigned: Vcsec.UnsignedMessage,
         label: String,
-    ) = sendMutex.withLock {
-        val state = domainStates[UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY]
+    ): Deferred<Boolean> = sendMutex.withLock {
+        val state = nextSigning(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY)
             ?: error("VCSEC session not yet established — call requestSessionInfo first")
 
         val innerBytes = unsigned.toByteArray()
-        state.counter += 1
         val counter = state.counter
-        val expiresAt = vehicleClockNow(state) + COMMAND_EXPIRY_SEC
+        val expiresAt = state.expiresAt
 
         val mac = state.session.newHmac("authenticated command")
         val tag = Metadata.hmac(mac)
@@ -657,33 +706,80 @@ class TeslaSession(
             )
             .build()
 
-        val uuid = ByteString.copyFrom(randomBytes(16))
-        val msg = UniversalMessage.RoutableMessage.newBuilder()
-            .setToDestination(
-                UniversalMessage.Destination.newBuilder().setDomain(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY)
-            )
-            .setFromDestination(
-                UniversalMessage.Destination.newBuilder()
-                    .setRoutingAddress(ByteString.copyFrom(randomBytes(16)))
-            )
+        val msg = newRoutable(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY)
             .setProtobufMessageAsBytes(ByteString.copyFrom(innerBytes))
             .setSignatureData(sigData)
-            .setUuid(uuid)
             .build()
+        val uuid = msg.uuid
 
         // Track for both the existing fault-handler lookup (`signedMessageStatus`) and the
         // new timeout watcher below. tag is unused for VCSEC replies (no AEAD decryption
         // on the response path) but PendingRequest's shape is shared with infotainment.
-        pendingByUuid[uuid] = PendingRequest(ByteArray(0), label, System.currentTimeMillis())
+        val pending = PendingRequest(ByteArray(0), label, elapsedRealtimeMs())
+        trackPending(uuid, pending)
 
         val bytes = msg.toByteArray()
         Log.i(TAG, "TX $label counter=$counter expiresAt=$expiresAt bytes=${bytes.size}")
-        connection.send(bytes)
+        try {
+            connection.send(bytes)
+        } catch (e: Throwable) {
+            pendingByUuid.remove(uuid)
+            pending.reply.complete(false)
+            throw e
+        }
 
         val timeoutSec = commandTimeoutSecProvider()
         if (timeoutSec > 0) {
             scope.launch { watchSignedTimeout(uuid, label, timeoutSec) }
         }
+        pending.reply
+    }
+
+    /** Bump [domain]'s counter and capture everything the signer needs, atomically. */
+    private fun nextSigning(domain: UniversalMessage.Domain): SigningSnapshot? = synchronized(stateLock) {
+        val state = domainStates[domain] ?: return null
+        state.counter += 1
+        SigningSnapshot(state.session, state.epoch, state.counter, vehicleClockNow(state) + COMMAND_EXPIRY_SEC)
+    }
+
+    /**
+     * Start a RoutableMessage to [domain] with a fresh random routing address and UUID, and
+     * remember the request so its reply can be matched (see [SentRequest]).
+     */
+    private fun newRoutable(
+        domain: UniversalMessage.Domain,
+        challenge: ByteArray? = null,
+    ): UniversalMessage.RoutableMessage.Builder {
+        val now = elapsedRealtimeMs()
+        sentByAddress.entries.removeIf { now - it.value.sentAtMs > REQUEST_TTL_MS }
+        val uuid = ByteString.copyFrom(randomBytes(16))
+        val address = ByteString.copyFrom(randomBytes(16))
+        sentByAddress[address] = SentRequest(domain, uuid, challenge, now)
+        return UniversalMessage.RoutableMessage.newBuilder()
+            .setToDestination(UniversalMessage.Destination.newBuilder().setDomain(domain))
+            .setFromDestination(UniversalMessage.Destination.newBuilder().setRoutingAddress(address))
+            .setUuid(uuid)
+    }
+
+    /** The request [msg] answers: by routing address (VCSEC), falling back to `request_uuid`. */
+    private fun requestFor(msg: UniversalMessage.RoutableMessage): SentRequest? {
+        val byAddress = if (msg.toDestination.hasRoutingAddress()) sentByAddress[msg.toDestination.routingAddress] else null
+        if (byAddress != null) return byAddress
+        if (msg.requestUuid.isEmpty) return null
+        return sentByAddress.values.firstOrNull { it.uuid == msg.requestUuid }
+    }
+
+    /**
+     * Register [pending] under [uuid], first expiring entries the car never answered (e.g.
+     * infotainment requests sent while it was asleep) so the map can't grow without bound
+     * over a long-lived connection.
+     */
+    private fun trackPending(uuid: ByteString, pending: PendingRequest) {
+        val now = elapsedRealtimeMs()
+        pendingByUuid.entries.removeIf { (_, p) ->
+            (now - p.sentAtMs > PENDING_TTL_MS).also { stale -> if (stale) p.reply.complete(false) }
+        }
+        pendingByUuid[uuid] = pending
     }
 
     /**
@@ -700,19 +796,27 @@ class TeslaSession(
     ) {
         delay(timeoutSec * 1000L)
         // Reply already landed → handleIncoming removed the entry. Nothing to do.
-        if (pendingByUuid.remove(uuid) == null) return
+        val pending = pendingByUuid.remove(uuid) ?: return
+        pending.reply.complete(false)
         Log.w(TAG, "$label unanswered after ${timeoutSec}s — refreshing VCSEC session")
         runCatching { requestSessionInfo(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY) }
             .onFailure { Log.w(TAG, "auto-refresh requestSessionInfo failed: ${it.message}") }
     }
 
     private fun vehicleClockNow(state: DomainState): Int {
-        val elapsedSec = (System.currentTimeMillis() - state.realTimeAtHandshake) / 1000
+        val elapsedSec = (elapsedRealtimeMs() - state.elapsedAtHandshake) / 1000
         return (state.clockAtHandshake + elapsedSec).toInt()
     }
 
     private companion object Const {
         const val COMMAND_EXPIRY_SEC = 5
+        /**
+         * How long after a request its SessionInfo reply is still accepted. Generous next to
+         * vehicle-command's default because infotainment can take seconds to wake over BLE.
+         */
+        const val REQUEST_TTL_MS = 30_000L
+        /** Unanswered requests older than this are dropped from [pendingByUuid]. */
+        const val PENDING_TTL_MS = 120_000L
         val VOID: Common.Void = Common.Void.getDefaultInstance()
     }
 
@@ -729,6 +833,7 @@ class TeslaSession(
             publicKey = identity.publicKeyBytes(),
             formFactor = Vcsec.KeyFormFactor.KEY_FORM_FACTOR_ANDROID_DEVICE,
             role = role,
+            target = _enrollment,
         )
     }
 
@@ -749,6 +854,7 @@ class TeslaSession(
             publicKey = keycardPublicKey,
             formFactor = Vcsec.KeyFormFactor.KEY_FORM_FACTOR_NFC_CARD,
             role = role,
+            target = _keycardEnrollment,
         )
     }
 
@@ -756,8 +862,10 @@ class TeslaSession(
         publicKey: ByteArray,
         formFactor: Vcsec.KeyFormFactor,
         role: Keys.Role,
+        target: MutableStateFlow<Enrollment>,
     ) {
-        _enrollment.value = Enrollment.Requested
+        target.value = Enrollment.Requested
+        pendingEnrollment = target
         val whitelistOp = Vcsec.WhitelistOperation.newBuilder()
             .setAddKeyToWhitelistAndAddPermissions(
                 Vcsec.PermissionChange.newBuilder()
@@ -772,16 +880,8 @@ class TeslaSession(
         val unsigned = Vcsec.UnsignedMessage.newBuilder()
             .setWhitelistOperation(whitelistOp)
             .build()
-        val msg = UniversalMessage.RoutableMessage.newBuilder()
-            .setToDestination(
-                UniversalMessage.Destination.newBuilder().setDomain(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY)
-            )
-            .setFromDestination(
-                UniversalMessage.Destination.newBuilder()
-                    .setRoutingAddress(ByteString.copyFrom(randomBytes(16)))
-            )
+        val msg = newRoutable(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY)
             .setProtobufMessageAsBytes(ByteString.copyFrom(unsigned.toByteArray()))
-            .setUuid(ByteString.copyFrom(randomBytes(16)))
             .build()
         val bytes = msg.toByteArray()
         Log.i(TAG, "TX whitelist-add role=$role form=$formFactor bytes=${bytes.size}")
@@ -803,16 +903,8 @@ class TeslaSession(
         val unsigned = Vcsec.UnsignedMessage.newBuilder()
             .setInformationRequest(infoReq)
             .build()
-        val msg = UniversalMessage.RoutableMessage.newBuilder()
-            .setToDestination(
-                UniversalMessage.Destination.newBuilder().setDomain(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY)
-            )
-            .setFromDestination(
-                UniversalMessage.Destination.newBuilder()
-                    .setRoutingAddress(ByteString.copyFrom(randomBytes(16)))
-            )
+        val msg = newRoutable(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY)
             .setProtobufMessageAsBytes(ByteString.copyFrom(unsigned.toByteArray()))
-            .setUuid(ByteString.copyFrom(randomBytes(16)))
             .build()
         val bytes = msg.toByteArray()
         Log.i(TAG, "TX info-request GET_STATUS bytes=${bytes.size}")
@@ -822,20 +914,16 @@ class TeslaSession(
     /** Send a session_info_request for [domain] over the connection. */
     suspend fun requestSessionInfo(domain: UniversalMessage.Domain) {
         _status.value = Status.Requested(domain)
-        val msg = UniversalMessage.RoutableMessage.newBuilder()
-            .setToDestination(
-                UniversalMessage.Destination.newBuilder().setDomain(domain)
-            )
-            .setFromDestination(
-                UniversalMessage.Destination.newBuilder()
-                    .setRoutingAddress(ByteString.copyFrom(randomBytes(16)))
-            )
+        // The vehicle authenticates its reply with our request UUID as the challenge
+        // (protocol.md, "Response authentication"). The explicit challenge field is kept
+        // because it's what this client has always sent; the reply verifier accepts either.
+        val challenge = randomBytes(16)
+        val msg = newRoutable(domain, challenge)
             .setSessionInfoRequest(
                 UniversalMessage.SessionInfoRequest.newBuilder()
                     .setPublicKey(ByteString.copyFrom(identity.publicKeyBytes()))
-                    .setChallenge(ByteString.copyFrom(randomBytes(16)))
+                    .setChallenge(ByteString.copyFrom(challenge))
             )
-            .setUuid(ByteString.copyFrom(randomBytes(16)))
             .build()
         val bytes = msg.toByteArray()
         Log.i(TAG, "TX session_info_request domain=$domain bytes=${bytes.size}")
@@ -843,75 +931,98 @@ class TeslaSession(
     }
 
     private fun handleIncoming(bytes: ByteArray) {
-        _rxCount.value = _rxCount.value + 1
+        _rxCount.update { it + 1 }
         val msg = try {
             UniversalMessage.RoutableMessage.parseFrom(bytes)
         } catch (e: Throwable) {
-            Log.w(TAG, "parse RoutableMessage failed: ${e.message} raw=${bytes.toHex()}")
+            Log.w(TAG, "parse RoutableMessage failed (${bytes.size}B): ${e.message}")
             return
         }
-        val fromDom = if (msg.fromDestination.hasDomain()) msg.fromDestination.domain.name else "addr"
-        Log.i(TAG, "RX from=$fromDom payload=${msg.payloadCase}")
-
-        // Any VCSEC reply that echoes our request UUID is proof the car saw the command —
-        // clear the pending tracker so the timeout watcher in sendVcsecSigned doesn't fire.
-        // The successful-RKE path lands here as PROTOBUF_MESSAGE_AS_BYTES (often with an
-        // empty FromVCSECMessage); the failed path lands below as signedMessageStatus and
-        // has its own remove. Either way we want exactly one clear per command.
         val fromDomain = if (msg.fromDestination.hasDomain()) msg.fromDestination.domain else null
-        if (fromDomain == UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY &&
-            !msg.requestUuid.isEmpty
-        ) {
-            pendingByUuid.remove(msg.requestUuid)?.let {
-                Log.i(TAG, "VCSEC ack for ${it.label}")
+        Log.i(TAG, "RX from=${fromDomain?.name ?: "addr"} payload=${msg.payloadCase}")
+
+        val request = requestFor(msg)
+        val faulted = msg.hasSignedMessageStatus() &&
+            msg.signedMessageStatus.signedMessageFault != UniversalMessage.MessageFault_E.MESSAGEFAULT_ERROR_NONE
+
+        // Any VCSEC reply to one of our signed commands is proof the car saw it — settle the
+        // pending entry so the timeout watcher in sendVcsecSigned doesn't fire. The
+        // successful-RKE path lands as PROTOBUF_MESSAGE_AS_BYTES (often with an empty
+        // FromVCSECMessage); a rejected one carries a signedMessageStatus fault.
+        if (fromDomain == UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY && request != null) {
+            pendingByUuid.remove(request.uuid)?.let { pending ->
+                pending.reply.complete(!faulted)
+                if (faulted) {
+                    Log.w(TAG, "VCSEC rejected ${pending.label}: ${msg.signedMessageStatus.signedMessageFault}")
+                } else {
+                    Log.i(TAG, "VCSEC ack for ${pending.label}")
+                }
             }
         }
 
-        if (msg.payloadCase == UniversalMessage.RoutableMessage.PayloadCase.PROTOBUF_MESSAGE_AS_BYTES) {
-            if (fromDomain == UniversalMessage.Domain.DOMAIN_INFOTAINMENT) {
-                handleInfotainmentResponse(msg)
-            } else {
-                handleVcsecMessage(msg.protobufMessageAsBytes.toByteArray())
+        when (msg.payloadCase) {
+            UniversalMessage.RoutableMessage.PayloadCase.PROTOBUF_MESSAGE_AS_BYTES -> {
+                if (fromDomain == UniversalMessage.Domain.DOMAIN_INFOTAINMENT) {
+                    handleInfotainmentResponse(msg)
+                } else {
+                    handleVcsecMessage(msg.protobufMessageAsBytes.toByteArray())
+                }
             }
+            UniversalMessage.RoutableMessage.PayloadCase.SESSION_INFO ->
+                handleSessionInfo(msg, fromDomain, request)
+            else -> {
+                // No payload (e.g. infotainment rejecting a signed command). Surface the
+                // signedMessageStatus so we can see which fault the car returned, and
+                // discard any pending entry so we don't leak it.
+                if (msg.hasSignedMessageStatus()) {
+                    val status = msg.signedMessageStatus
+                    val pending = request?.let { pendingByUuid.remove(it.uuid) }
+                    pending?.reply?.complete(!faulted)
+                    Log.w(
+                        TAG,
+                        "RX ${fromDomain?.name ?: "addr"} no payload — fault=${status.signedMessageFault} " +
+                            "op=${status.operationStatus} for ${pending?.label ?: "?"}",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Apply a SessionInfo reply — but only after authenticating it. Without this check an
+     * attacker on the BLE link could relay the car's real public key and epoch with a forged
+     * clock, and we'd sign commands that stay valid long after we sent them (protocol.md,
+     * "Response authentication").
+     */
+    private fun handleSessionInfo(
+        msg: UniversalMessage.RoutableMessage,
+        fromDomain: UniversalMessage.Domain?,
+        request: SentRequest?,
+    ) {
+        if (request == null || elapsedRealtimeMs() - request.sentAtMs > REQUEST_TTL_MS) {
+            Log.w(TAG, "Dropping SessionInfo that doesn't answer a recent request of ours")
             return
         }
-        if (msg.payloadCase != UniversalMessage.RoutableMessage.PayloadCase.SESSION_INFO) {
-            // No payload (e.g. infotainment rejecting a signed command). Surface the
-            // signedMessageStatus so we can see which fault the car returned, and
-            // discard any pending entry so we don't leak it.
-            if (msg.hasSignedMessageStatus()) {
-                val status = msg.signedMessageStatus
-                val pending = pendingByUuid.remove(msg.requestUuid)
-                val label = pending?.label ?: "?"
-                Log.w(
-                    TAG,
-                    "RX $fromDom no payload — fault=${status.signedMessageFault} op=${status.operationStatus} for $label",
-                )
-            }
+        if (fromDomain != request.domain) {
+            Log.w(TAG, "Dropping SessionInfo from $fromDomain answering a ${request.domain} request")
             return
         }
+        val domain = request.domain
+        val encodedInfo = msg.sessionInfo.toByteArray()
         val info = try {
-            Signatures.SessionInfo.parseFrom(msg.sessionInfo)
+            Signatures.SessionInfo.parseFrom(encodedInfo)
         } catch (e: Throwable) {
             Log.w(TAG, "parse SessionInfo failed: ${e.message}")
             _status.value = Status.Failed("invalid SessionInfo: ${e.message}")
             return
         }
-        Log.i(
-            TAG,
-            "SessionInfo status=${info.status} counter=${info.counter} clock=${info.clockTime} epoch=${info.epoch.toByteArray().toHex()}",
-        )
-
-        val domain = if (msg.fromDestination.hasDomain()) {
-            msg.fromDestination.domain
-        } else {
-            UniversalMessage.Domain.DOMAIN_BROADCAST
-        }
+        Log.i(TAG, "SessionInfo domain=$domain status=${info.status} counter=${info.counter} clock=${info.clockTime}")
 
         // Unpaired keys get a SessionInfo with status=KEY_NOT_ON_WHITELIST and an
         // empty publicKey field — that's a normal "not on whitelist yet" reply, not
         // a malformed message. Surface it as Established with the non-OK enum so
-        // the UI can offer Enroll; just don't try to derive an ECDH session.
+        // the UI can offer Enroll; just don't try to derive an ECDH session. There's
+        // no shared key to authenticate it with, but nothing here is used for signing.
         val pubBytes = info.publicKey.toByteArray()
         if (info.status != Signatures.Session_Info_Status.SESSION_INFO_STATUS_OK) {
             Log.i(TAG, "SessionInfo non-OK (status=${info.status}, pubKey=${pubBytes.size}B) — skipping ECDH")
@@ -940,27 +1051,59 @@ class TeslaSession(
             return
         }
 
-        sessions[domain] = derived
-        domainStates[domain] = DomainState(
-            session = derived,
-            epoch = info.epoch.toByteArray(),
-            counter = info.counter,
-            clockAtHandshake = info.clockTime.toLong() and 0xFFFFFFFFL,
-            realTimeAtHandshake = System.currentTimeMillis(),
-        )
+        val tag = if (msg.signatureData.hasSessionInfoTag()) {
+            msg.signatureData.sessionInfoTag.tag.toByteArray()
+        } else {
+            ByteArray(0)
+        }
+        val vinBytes = vin.toByteArray(Charsets.US_ASCII)
+        // The spec's challenge is our request UUID. vehicle-command passes the reply's
+        // request_uuid as received (VCSEC may leave it empty), so accept that too, plus the
+        // explicit challenge we sent. Every candidate still needs the ECDH session key to
+        // produce a valid tag, so none lets an attacker forge or forward-date session info.
+        val challenges = listOfNotNull(request.uuid, msg.requestUuid, request.challenge?.let(ByteString::copyFrom))
+            .distinct()
+        val authentic = challenges.any { derived.verifySessionInfo(vinBytes, it.toByteArray(), encodedInfo, tag) }
+        if (!authentic) {
+            Log.w(TAG, "SessionInfo for $domain failed authentication (tag=${tag.size}B) — dropping")
+            _status.value = Status.Failed("session info failed authentication")
+            return
+        }
+        // One reply per request: a replay of this same (authentic) reply is ignored.
+        sentByAddress.values.removeIf { it === request }
+
+        val epoch = info.epoch.toByteArray()
+        val clock = info.clockTime.toLong() and 0xFFFFFFFFL
+        val state = synchronized(stateLock) {
+            val prev = domainStates[domain]
+            val sameEpoch = prev != null && prev.epoch.contentEquals(epoch)
+            if (prev != null && sameEpoch && clock < prev.clockAtHandshake) {
+                // Older than what we already hold. Like Signer.UpdateSessionInfo, only move
+                // the clock forward within an epoch.
+                Log.w(TAG, "Ignoring stale SessionInfo for $domain (clock $clock < ${prev.clockAtHandshake})")
+                prev
+            } else {
+                // Within an epoch the counter only rises, so a reordered reply can't make us
+                // reuse a counter the car has already seen.
+                val counter = if (prev != null && sameEpoch && Integer.compareUnsigned(prev.counter, info.counter) > 0) {
+                    prev.counter
+                } else {
+                    info.counter
+                }
+                DomainState(derived, epoch, counter, clock, elapsedRealtimeMs()).also { domainStates[domain] = it }
+            }
+        }
         _status.value = Status.Established(
             domain = domain,
-            counter = info.counter,
-            epochHex = info.epoch.toByteArray().toHex(),
-            vehicleClockSec = info.clockTime.toLong() and 0xFFFFFFFFL,
+            counter = state.counter,
+            epochHex = state.epoch.toHex(),
+            vehicleClockSec = state.clockAtHandshake,
             statusEnum = info.status,
         )
-        Log.i(TAG, "Session derived for $domain K=${derived.key.toHex()}")
+        Log.i(TAG, "Session established for $domain")
 
         // Once Infotainment is up, fetch the data the UI needs (range, window state).
-        if (domain == UniversalMessage.Domain.DOMAIN_INFOTAINMENT &&
-            info.status == Signatures.Session_Info_Status.SESSION_INFO_STATUS_OK
-        ) {
+        if (domain == UniversalMessage.Domain.DOMAIN_INFOTAINMENT) {
             scope.launch {
                 runCatching { requestVehicleData() }
                     .onFailure { Log.w(TAG, "auto GET_VEHICLE_DATA failed: ${it.message}") }
@@ -991,7 +1134,12 @@ class TeslaSession(
             TAG,
             "WhitelistOpStatus op=${cmd.operationStatus} info=${wls.whitelistOperationInformation}",
         )
-        _enrollment.value = when (cmd.operationStatus) {
+        val target = pendingEnrollment
+        if (target == null) {
+            Log.i(TAG, "WhitelistOpStatus with no enrollment in flight — ignoring")
+            return
+        }
+        target.value = when (cmd.operationStatus) {
             Vcsec.OperationStatus_E.OPERATIONSTATUS_OK ->
                 Enrollment.Success
             Vcsec.OperationStatus_E.OPERATIONSTATUS_WAIT ->
@@ -1000,11 +1148,12 @@ class TeslaSession(
                 Enrollment.Failed(wls.whitelistOperationInformation.name)
             else -> Enrollment.Failed("unknown op status: ${cmd.operationStatus}")
         }
-        // Just landed on the whitelist — re-handshake both domains so the next
-        // session_info brings back a valid publicKey (lets us derive ECDH keys),
-        // and pull initial vehicle status + data without waiting for the user to
-        // bounce out and re-enter the car view.
-        if (cmd.operationStatus == Vcsec.OperationStatus_E.OPERATIONSTATUS_OK) {
+        if (cmd.operationStatus != Vcsec.OperationStatus_E.OPERATIONSTATUS_WAIT) pendingEnrollment = null
+        // This phone's BLE key just landed on the whitelist — re-handshake both domains so
+        // the next session_info brings back a valid publicKey (lets us derive ECDH keys),
+        // and pull initial vehicle status + data without waiting for the user to bounce out
+        // and re-enter the car view. A keycard enrollment doesn't change the BLE key's status.
+        if (cmd.operationStatus == Vcsec.OperationStatus_E.OPERATIONSTATUS_OK && target === _enrollment) {
             scope.launch {
                 runCatching { requestSessionInfo(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY) }
                     .onFailure { Log.w(TAG, "post-enroll VCSEC session_info failed: ${it.message}") }
@@ -1028,7 +1177,7 @@ class TeslaSession(
      * BAD_DECRYPT, which is what bit us in v0.1.2.
      */
     private fun handleInfotainmentResponse(msg: UniversalMessage.RoutableMessage) {
-        val state = domainStates[UniversalMessage.Domain.DOMAIN_INFOTAINMENT]
+        val state = synchronized(stateLock) { domainStates[UniversalMessage.Domain.DOMAIN_INFOTAINMENT] }
         if (state == null) {
             Log.w(TAG, "Infotainment RX but no session established yet — dropping")
             return
@@ -1080,9 +1229,9 @@ class TeslaSession(
                 TAG,
                 "Infotainment decrypt failed for ${pending.label}: ${e.message} " +
                     "resp.counter=${respSig.counter} msg.flags=${msg.flags} " +
-                    "msgStatus.op=${msg.signedMessageStatus.operationStatus} fault=$fault " +
-                    "reqHash=${requestHash.toHex()} aad=${aad.toHex()}",
+                    "msgStatus.op=${msg.signedMessageStatus.operationStatus} fault=$fault",
             )
+            pending.reply.complete(false)
             return
         }
 
@@ -1090,8 +1239,10 @@ class TeslaSession(
             CarServer.Response.parseFrom(plaintext)
         } catch (e: Throwable) {
             Log.w(TAG, "Infotainment Response parse failed for ${pending.label}: ${e.message}")
+            pending.reply.complete(false)
             return
         }
+        pending.reply.complete(true)
 
         Log.i(
             TAG,

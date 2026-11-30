@@ -4,7 +4,9 @@ plugins {
 
 android {
     namespace = "com.tkey.crypto"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         minSdk = 31
@@ -18,4 +20,8 @@ android {
     kotlin {
         jvmToolchain(21)
     }
+}
+
+dependencies {
+    testImplementation(libs.junit)
 }

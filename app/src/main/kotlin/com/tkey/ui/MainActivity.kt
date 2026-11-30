@@ -139,6 +139,7 @@ import com.tesla.generated.carserver.vehicle.Vehicle
 import com.tesla.generated.universalmessage.UniversalMessage
 import com.tesla.generated.vcsec.Vcsec
 import com.tkey.ble.CarConnection
+import com.tkey.ble.CarScanner
 import com.tkey.crypto.Identity
 import com.tkey.keycard.KeycardIdentity
 import com.tkey.session.TeslaSession
@@ -178,8 +179,10 @@ class MainActivity : ComponentActivity() {
                 Scaffold(
                     containerColor = MaterialTheme.colorScheme.background,
                     contentWindowInsets = WindowInsets(0),
-                ) { _ ->
-                    Box(Modifier.fillMaxSize().background(BackgroundGradient())) {
+                ) { innerPadding ->
+                    // contentWindowInsets is zero, so this is a no-op today; applying it keeps
+                    // content clear of any app bar added later.
+                    Box(Modifier.fillMaxSize().padding(innerPadding).background(BackgroundGradient())) {
                         Screen(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -238,18 +241,27 @@ private fun Screen(modifier: Modifier = Modifier) {
     val active = phase !is CarController.Phase.Idle
     val coScope = rememberCoroutineScope()
 
-    // Flip paired=true when either the user just enrolled successfully, or the car
-    // came back with an OK session_info (key was already on the whitelist). The vin
-    // is read from the running session so this works whether the controller was
-    // started from the car view or from settings.
+    // Track whether this phone's BLE key is on the car's whitelist. paired=true when the user
+    // just enrolled it, or the car came back with an OK session_info (key was already on the
+    // whitelist). paired=false when VCSEC says the key isn't on the whitelist (e.g. it was
+    // removed in the car), so the controller stops auto-handshaking and the UI offers Enroll.
+    // `enrollment` tracks only the BLE key — phone-as-keycard has its own flow. The vin is
+    // read from the running session so this works whether the controller was started from
+    // the car view or from settings.
     LaunchedEffect(enrollment, sessionStatus, session) {
         val sessVin = session?.vin ?: return@LaunchedEffect
-        if (sessVin.length != 17 || carStore.isPaired(sessVin)) return@LaunchedEffect
+        if (sessVin.length != 17) return@LaunchedEffect
         val enrolled = enrollment is TeslaSession.Enrollment.Success
-        val okSession = sessionStatus is TeslaSession.Status.Established &&
-            sessionStatus.statusEnum ==
-                com.tesla.generated.signatures.Signatures.Session_Info_Status.SESSION_INFO_STATUS_OK
-        if (enrolled || okSession) carStore.setPaired(sessVin, true)
+        val vcsec = (sessionStatus as? TeslaSession.Status.Established)
+            ?.takeIf { it.domain == UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY }
+        val okSession = vcsec?.statusEnum ==
+            com.tesla.generated.signatures.Signatures.Session_Info_Status.SESSION_INFO_STATUS_OK
+        val notWhitelisted = vcsec?.statusEnum ==
+            com.tesla.generated.signatures.Signatures.Session_Info_Status.SESSION_INFO_STATUS_KEY_NOT_ON_WHITELIST
+        when {
+            enrolled || okSession -> carStore.setPaired(sessVin, true)
+            notWhitelisted -> carStore.setPaired(sessVin, false)
+        }
     }
 
     // VIN to start once permissions come back from the system dialog.
@@ -259,13 +271,14 @@ private fun Screen(modifier: Modifier = Modifier) {
     ) { grants ->
         val target = pendingStartVin
         pendingStartVin = null
-        if (grants.values.all { it }) {
-            statusError = null
+        val denied = grants.filterValues { !it }.keys
+        if (denied.isEmpty()) {
+            statusError = CarScanner.locationProblem(ctx)
             if (target != null && target.length == 17) {
                 controller.start(target) { carStore.isPaired(target) }
             }
         } else {
-            statusError = "Permission denied: ${grants.filterValues { !it }.keys.joinToString()}"
+            statusError = permissionDeniedMessage(denied)
         }
     }
 
@@ -278,12 +291,17 @@ private fun Screen(modifier: Modifier = Modifier) {
         val needed = arrayOf(
             Manifest.permission.BLUETOOTH_SCAN,
             Manifest.permission.BLUETOOTH_CONNECT,
+            // BLE scan results for the car need precise location (see CarScanner). Android
+            // requires coarse to be requested alongside fine.
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
         )
         val missing = needed.filter {
             ctx.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            statusError = null
+            // Permissions are fine, but the system Location toggle may still be off.
+            statusError = CarScanner.locationProblem(ctx)
             controller.start(targetVin) { carStore.isPaired(targetVin) }
         } else {
             pendingStartVin = targetVin
@@ -495,7 +513,13 @@ private fun Screen(modifier: Modifier = Modifier) {
                                 statusError = null
                                 startWithPermissions(car.vin)
                             },
-                            onSettings = { settingsVin = car.vin },
+                            onSettings = {
+                                // Settings starts the controller for this car, and backing out
+                                // lands on its active screen — which needs to know which car.
+                                vin = car.vin
+                                selectedName = car.name
+                                settingsVin = car.vin
+                            },
                             onDelete = {
                                 val updated = carStore.remove(car.vin)
                                 cars.clear()
@@ -2892,6 +2916,7 @@ private fun ProximitySettingsScreen(
     val session = controller.session.collectAsState().value
     val sessionStatus = session?.status?.collectAsState()?.value
     val enrollment = session?.enrollment?.collectAsState()?.value
+    val keycardEnrollment = session?.keycardEnrollment?.collectAsState()?.value
     val phase = controller.phase.collectAsState().value
     val connection = controller.connection.collectAsState().value
     val connState = connection?.state?.collectAsState()?.value
@@ -2903,7 +2928,7 @@ private fun ProximitySettingsScreen(
     // a full BLE rescan + handshake, which makes Lock/Unlock fail for the next
     // few seconds after the user pops in to glance at settings.
     LaunchedEffect(car.vin) {
-        if (controller.session.value?.vin != car.vin) onStart()
+        if (!controller.isRunningFor(car.vin)) onStart()
     }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -3024,6 +3049,18 @@ private fun ProximitySettingsScreen(
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary,
                 )
+                if (keycardEnrollment is TeslaSession.Enrollment.Requested ||
+                    keycardEnrollment is TeslaSession.Enrollment.AwaitingKeycard
+                ) {
+                    KeycardPrompt()
+                }
+                when (keycardEnrollment) {
+                    is TeslaSession.Enrollment.Success -> "Phone registered as a keycard"
+                    is TeslaSession.Enrollment.AwaitingKeycard -> "Awaiting keycard tap…"
+                    is TeslaSession.Enrollment.Requested -> "Sent request — tap an existing keycard on the center console"
+                    is TeslaSession.Enrollment.Failed -> "Keycard pairing failed: ${keycardEnrollment.reason}"
+                    else -> null
+                }?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = TextSecondary) }
                 SecondaryButton(
                     modifier = Modifier.fillMaxWidth(),
                     text = "Pair phone as keycard",
@@ -3438,6 +3475,14 @@ private fun serviceStateLabel(s: ProximityRegistry.ServiceState): String = when 
     ProximityRegistry.ServiceState.Commanding -> "commanding"
     ProximityRegistry.ServiceState.Idle -> "idle"
     ProximityRegistry.ServiceState.WaitingForBluetooth -> "waiting for bluetooth"
+    ProximityRegistry.ServiceState.LocationUnavailable -> "needs location"
+}
+
+private fun permissionDeniedMessage(denied: Set<String>): String = when {
+    Manifest.permission.ACCESS_FINE_LOCATION in denied ->
+        "TKey needs precise location to find your car: Android hides Tesla Bluetooth " +
+            "beacons from apps without it. Location is never stored or sent anywhere."
+    else -> "Permission denied: ${denied.joinToString { it.substringAfterLast('.') }}"
 }
 
 // endregion

@@ -26,11 +26,19 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "TKey.Ctrl"
 
 /** How long the foreground link check waits for the car to answer before restarting. */
 private const val PING_TIMEOUT_MS = 2_000L
+
+/**
+ * How long to wait for VCSEC's session_info reply. Without a bound, a lost request left the
+ * UI stuck on "Handshaking" for as long as the link stayed up — and the foreground check
+ * deliberately leaves an in-progress handshake alone, so reopening the app didn't help.
+ */
+private const val HANDSHAKE_TIMEOUT_MS = 10_000L
 
 /**
  * Drives the full scan → connect → session-handshake pipeline for one car
@@ -65,6 +73,8 @@ class CarController(
 
     private val scope = MainScope()
     private var loopJob: Job? = null
+    /** Last loop cancelled by [stop], so the next [start] can wait for its cleanup. */
+    private var stoppedJob: Job? = null
     private var infotainmentJob: Job? = null
     private var resumeCheckJob: Job? = null
     // Remembered from start() so the foreground link check can do a full pipeline
@@ -84,17 +94,22 @@ class CarController(
         activePairedProvider = pairedProvider
         // Chain the new loop after the old one's `finally { cleanupSession() }` so we don't
         // race a still-disconnecting connection from the previous iteration.
-        val previous = loopJob
+        val previous = loopJob ?: stoppedJob
+        stoppedJob = null
         loopJob = scope.launch {
             previous?.cancelAndJoin()
             runLoop(vin, pairedProvider)
         }
     }
 
+    /** True while the scan/connect/handshake loop is running for [vin]. */
+    fun isRunningFor(vin: String): Boolean = activeVin == vin && loopJob?.isActive == true
+
     fun stop() {
         activeVin = null
         resumeCheckJob?.cancel()
         resumeCheckJob = null
+        stoppedJob = loopJob
         loopJob?.cancel()
         loopJob = null
         cleanupSession()
@@ -258,13 +273,17 @@ class CarController(
         _phase.value = Phase.Handshaking
         s.requestSessionInfo(UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY)
 
-        // Race handshake against transport — don't hang if the link drops mid-handshake.
-        val outcome = combine(s.status, conn.state) { ss, cs -> ss to cs }
-            .first { (ss, cs) ->
-                ss is TeslaSession.Status.Established ||
-                    ss is TeslaSession.Status.Failed ||
-                    cs !is CarConnection.State.Ready
-            }
+        // Race handshake against transport — don't hang if the link drops mid-handshake,
+        // and don't wait forever if the car never answers.
+        val outcome = withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) {
+            combine(s.status, conn.state) { ss, cs -> ss to cs }
+                .first { (ss, cs) ->
+                    (ss is TeslaSession.Status.Established &&
+                        ss.domain == UniversalMessage.Domain.DOMAIN_VEHICLE_SECURITY) ||
+                        ss is TeslaSession.Status.Failed ||
+                        cs !is CarConnection.State.Ready
+                }
+        } ?: error("No session_info reply from the car within ${HANDSHAKE_TIMEOUT_MS / 1000}s")
         val (sessStatus, transState) = outcome
         if (transState !is CarConnection.State.Ready) {
             error("Transport dropped during handshake: $transState")

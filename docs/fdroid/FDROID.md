@@ -9,12 +9,14 @@ buildserver, with no proprietary dependencies and no anti-features beyond what's
 declared. tiki clears all of those:
 
 - **License:** Apache-2.0 (`LICENSE`).
-- **No proprietary deps:** AndroidX + Compose + Coroutines + Tink + protobuf-lite.
+- **No proprietary deps:** AndroidX + Compose + Coroutines + protobuf-lite.
   No Google Play Services, no Firebase, no Cast SDK, no analytics, no crash
   reporting.
 - **No `INTERNET` permission** in the manifest. The app cannot phone home even if
   a future bug tried to.
-- **No location permission.** BLE scan uses `usesPermissionFlags="neverForLocation"`.
+- **Location permission, no location use.** Precise location is requested only because
+  Android hides Tesla's iBeacon advertisements from LE scans by apps without it (see the
+  README's "Why location?"). No location API is called; no background location is requested.
 - **Pinned versions** via `gradle/libs.versions.toml`. No `+` or dynamic ranges.
 - **Release signing is conditional.** If `keystore.properties` is present (local
   dev) or `TKEY_KEYSTORE_*` env vars are set (CI), `assembleRelease` produces a
@@ -30,7 +32,7 @@ declared. tiki clears all of those:
 2. Add a changelog entry at `fastlane/metadata/android/en-US/changelogs/<versionCode>.txt`.
 3. Verify a clean release build:
    ```sh
-   JAVA_HOME=~/Downloads/android-studio-panda4-patch1-linux/android-studio/jbr \
+   JAVA_HOME=~/Downloads/android-studio-rabbit2-patch3-linux/android-studio/jbr \
      ./gradlew clean :app:assembleRelease
    ```
 4. Tag with a `v`-prefix that the recipe's `UpdateCheckMode: Tags ^v.*` will match:
@@ -63,15 +65,15 @@ declared. tiki clears all of those:
 
 ## Known buildserver friction
 
-- **JDK 21:** AGP 9.2.1 requires JDK 21. The fdroiddata recipe in
+- **JDK 21:** every module declares a JDK 21 toolchain (`jvmToolchain(21)`). The fdroiddata recipe in
   `com.tkey.yml` pulls Temurin 21 in a `sudo:` block. If F-Droid's buildserver
   image is updated to bundle 21, drop that block.
-- **compileSdk 36 / AGP 9.2.1:** Bleeding-edge. If the buildserver's
-  `android-sdk` package lacks platform 36 or the build-tools needed by AGP 9.2,
+- **compileSdk 37.2 / AGP 9.5.3:** Bleeding-edge. If the buildserver's
+  `android-sdk` package lacks platform 37.2 or the build-tools needed by AGP 9.5,
   the build will fail at `configure`. The fix is on F-Droid's side (their
   `srvlib` images get bumped roughly quarterly) — if you see this, raise it in
   the fdroiddata MR and they will rebase onto a newer buildserver image.
-- **Gradle 9.5.1:** The wrapper at `gradle/wrapper/gradle-wrapper.properties`
+- **Gradle 9.9.3:** The wrapper at `gradle/wrapper/gradle-wrapper.properties`
   pins this; F-Droid's buildserver downloads it on demand. No action needed.
 
 ## Anti-Features

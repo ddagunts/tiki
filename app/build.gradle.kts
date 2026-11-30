@@ -26,14 +26,16 @@ val releaseSigningReady =
 
 android {
     namespace = "com.tkey"
-    compileSdk = 36
+    compileSdk {
+        version = release(37) { minorApiLevel = 2 }
+    }
 
     defaultConfig {
         applicationId = "com.tkey"
         minSdk = 31
         targetSdk = 36
-        versionCode = 17
-        versionName = "0.4.11"
+        versionCode = 18
+        versionName = "0.4.12"
     }
 
     signingConfigs {
@@ -81,10 +83,12 @@ dependencies {
     implementation(project(":core:proto"))
     implementation(project(":core:session"))
 
+    implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.kotlinx.coroutines.android)
+    testImplementation(libs.junit)
 
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

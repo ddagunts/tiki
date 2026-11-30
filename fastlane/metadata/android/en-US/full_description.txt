@@ -39,6 +39,6 @@ Once paired with the car, tiki can:
 * <b>Foreground service (connectedDevice)</b> — keeps the BLE session alive for Proximity unlock
 * <b>Notifications</b> — for the foreground-service notification (Android 13+)
 
-No INTERNET permission. No location permission (scan uses <i>neverForLocation</i>). No analytics, no crash reporting, no telemetry.
+No INTERNET permission. Precise location is requested only because Android hides Tesla's Bluetooth beacon from apps without it; TKey never reads your location and has no way to send anything off the phone. No analytics, no crash reporting, no telemetry.
 
 Source, issue tracker, and protocol notes: https://github.com/ddagunts/tiki

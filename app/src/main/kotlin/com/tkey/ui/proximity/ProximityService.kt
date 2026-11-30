@@ -10,7 +10,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.Manifest
 import android.app.Service
 import android.hardware.Sensor
 import android.hardware.SensorManager
@@ -19,6 +21,7 @@ import android.hardware.TriggerEventListener
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import com.tesla.generated.signatures.Signatures
 import com.tesla.generated.universalmessage.UniversalMessage
 import com.tkey.ble.CarConnection
 import com.tkey.ble.CarScanner
@@ -33,6 +36,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -50,13 +54,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 private const val TAG = "TKey.Prox"
 
 /**
- * Foreground service that runs one BLE-discovery loop and routes beacons to a per-VIN
+ * Foreground service that runs one BLE scan and routes Tesla beacons to a per-VIN
  * [ProximityFsm]. When an FSM emits an Unlock/Lock action, the service pauses scanning,
  * opens an ephemeral [CarConnection] + [TeslaSession], dispatches the RKE command, and
  * resumes scanning.
  *
  * Auto-stop: while neither a beacon nor a significant-motion event has been seen for
- * [IDLE_AFTER_MS], discovery is paused and the service waits on Android's
+ * [IDLE_AFTER_MS], scanning is paused and the service waits on Android's
  * `TYPE_SIGNIFICANT_MOTION` trigger sensor for the phone to start moving again.
  *
  * Lifecycle: started via [ProximityRegistry.refresh] when any car has proximity enabled.
@@ -65,9 +69,16 @@ private const val TAG = "TKey.Prox"
  */
 class ProximityService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    // Concurrent: reload() (onStartCommand thread) mutates while scannerLoop / tickerLoop
-    // (Default dispatcher coroutines) read. Plain HashMap can NPE / loop under structural mods.
+    /**
+     * Every coroutine here runs on this single-threaded dispatcher, and the main-thread entry
+     * points (onStartCommand, the Bluetooth receiver) hop onto it. That makes the job and flag
+     * fields below race-free: before, the main thread and Default-pool coroutines could both
+     * see `scannerJob == null` and start two scanners.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val serial = Dispatchers.Default.limitedParallelism(1)
+    private val scope = CoroutineScope(SupervisorJob() + serial)
+    // Concurrent maps kept as belt-and-braces; access is already serialized via [serial].
     private val fsms = ConcurrentHashMap<String, ProximityFsm>()
     private val targets = ConcurrentHashMap<String, String>() // VinHash localName -> VIN
     // Bounded so a stuck commander can't backlog stale actions; drop the oldest
@@ -84,11 +95,15 @@ class ProximityService : Service() {
     private var commanderStarted = false
     private var idleWatcherStarted = false
     private var inCommand = false
+    /** True while the current scanner may have been registered without location access. */
+    private var scannerNeedsUiRestart = false
 
-    private val lastBeaconAtMs = AtomicLong(0L)
+    // Seeded with the start time: only Tesla beacons pass the scan filters now, so with the car
+    // away none may ever arrive, and the idle countdown has to start without one.
+    private val lastBeaconAtMs = AtomicLong(System.currentTimeMillis())
     private val lastMotionAtMs = AtomicLong(System.currentTimeMillis())
 
-    @Volatile private var btEnabled = true
+    private var btEnabled = true
     private var btReceiver: BroadcastReceiver? = null
 
     override fun onCreate() {
@@ -98,13 +113,52 @@ class ProximityService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForeground(
-            NOTIF_ID,
-            buildNotification("TKey proximity", "Watching for vehicles"),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-        )
-        reload()
+        val fromUi = intent?.getBooleanExtra(EXTRA_FROM_UI, false) == true
+        startForegroundWithBestType()
+        scope.launch {
+            // BLE scan results need while-in-use location, which Android only extends to a
+            // location-type foreground service started while the app is visible. A scanner
+            // started after a background restart (START_STICKY) may be getting nothing; once
+            // the UI pokes us, restart it so the scan is re-registered with location access.
+            if (fromUi && scannerNeedsUiRestart) restartScanner()
+            scannerNeedsUiRestart = !fromUi
+            reload()
+        }
         return START_STICKY
+    }
+
+    /**
+     * Run as `connectedDevice|location` when location is granted (needed for scan results in
+     * the background), else `connectedDevice` alone — the scanner then reports the missing
+     * permission instead of the service failing to start.
+     */
+    private fun startForegroundWithBestType() {
+        val notification = buildNotification("TKey proximity", "Watching for vehicles")
+        val hasLocation = checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasLocation) {
+            try {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION,
+                )
+                return
+            } catch (e: SecurityException) {
+                Log.w(TAG, "location FGS type refused (${e.message}); continuing as connectedDevice only")
+            }
+        }
+        startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+    }
+
+    private suspend fun restartScanner() {
+        scannerJob?.let { prev ->
+            scannerJob = null
+            runCatching { prev.cancelAndJoin() }
+        }
+        if (fsms.isNotEmpty() && btEnabled && !inCommand) {
+            scannerJob = scope.launch { scannerLoop() }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -118,7 +172,8 @@ class ProximityService : Service() {
     }
 
     private fun registerBluetoothStateReceiver() {
-        btEnabled = getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+        val initiallyEnabled = getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
+        scope.launch { btEnabled = initiallyEnabled }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context, intent: Intent) {
                 if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
@@ -126,25 +181,7 @@ class ProximityService : Service() {
                     BluetoothAdapter.EXTRA_STATE,
                     BluetoothAdapter.STATE_OFF,
                 )
-                when (state) {
-                    BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
-                        if (btEnabled) {
-                            btEnabled = false
-                            Log.i(TAG, "Bluetooth disabled; pausing scanner")
-                            scope.launch { pauseForBluetooth() }
-                        }
-                    }
-                    BluetoothAdapter.STATE_ON -> {
-                        if (!btEnabled) {
-                            btEnabled = true
-                            Log.i(TAG, "Bluetooth re-enabled; resuming scanner")
-                            // Reset the motion timer so the idle watcher gives the FSM a
-                            // chance to see beacons before declaring idle.
-                            lastMotionAtMs.set(System.currentTimeMillis())
-                            ensureLoopsRunning()
-                        }
-                    }
-                }
+                scope.launch { onBluetoothState(state) }
             }
         }
         // RECEIVER_EXPORTED is required: ACTION_STATE_CHANGED is dispatched from the
@@ -156,6 +193,28 @@ class ProximityService : Service() {
             Context.RECEIVER_EXPORTED,
         )
         btReceiver = receiver
+    }
+
+    private suspend fun onBluetoothState(state: Int) {
+        when (state) {
+            BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                if (btEnabled) {
+                    btEnabled = false
+                    Log.i(TAG, "Bluetooth disabled; pausing scanner")
+                    pauseForBluetooth()
+                }
+            }
+            BluetoothAdapter.STATE_ON -> {
+                if (!btEnabled) {
+                    btEnabled = true
+                    Log.i(TAG, "Bluetooth re-enabled; resuming scanner")
+                    // Reset the motion timer so the idle watcher gives the FSM a
+                    // chance to see beacons before declaring idle.
+                    lastMotionAtMs.set(System.currentTimeMillis())
+                    ensureLoopsRunning()
+                }
+            }
+        }
     }
 
     private fun reload() {
@@ -219,26 +278,44 @@ class ProximityService : Service() {
 
     private suspend fun scannerLoop() {
         while (currentCoroutineContext().isActive) {
-            try {
-                CarScanner(this@ProximityService).discoverRaw().collect { beacon ->
-                    val now = System.currentTimeMillis()
-                    lastBeaconAtMs.set(now)
-                    val vin = targets[beacon.localName] ?: return@collect
-                    val fsm = fsms[vin] ?: return@collect
-                    val action = fsm.feed(beacon.rssi, now)
-                    ProximityRegistry.publishLive(
-                        vin,
-                        ProximityRegistry.LiveState(
-                            ema = fsm.emaRssi,
-                            lastRssi = beacon.rssi,
-                            fsmState = fsm.currentState,
-                            lastSeenMs = now,
-                            lastAction = action,
-                            lastActionMs = if (action != null) now else null,
-                        ),
-                    )
-                    if (action != null && isActionAllowed(vin, action)) actionQueue.send(vin to action)
+            // Checked here (not just inside the scanner) so the service can say why it's not
+            // scanning, and recover by itself once the user grants permission / flips Location on.
+            val locationProblem = CarScanner.locationProblem(this@ProximityService)
+            if (locationProblem != null) {
+                if (ProximityRegistry.serviceState.value != ProximityRegistry.ServiceState.LocationUnavailable) {
+                    Log.w(TAG, "not scanning: $locationProblem")
+                    ProximityRegistry.setServiceState(ProximityRegistry.ServiceState.LocationUnavailable)
+                    updateNotification(locationProblem)
                 }
+                delay(LOCATION_RECHECK_MS)
+                continue
+            }
+            if (ProximityRegistry.serviceState.value == ProximityRegistry.ServiceState.LocationUnavailable) {
+                ProximityRegistry.setServiceState(ProximityRegistry.ServiceState.Scanning)
+                refreshLiveNotification()
+            }
+            try {
+                CarScanner(this@ProximityService)
+                    .discoverRaw(targets.keys.toSet(), CarScanner.Mode.BALANCED)
+                    .collect { beacon ->
+                        val now = System.currentTimeMillis()
+                        lastBeaconAtMs.set(now)
+                        val vin = targets[beacon.localName] ?: return@collect
+                        val fsm = fsms[vin] ?: return@collect
+                        val action = fsm.feed(beacon.rssi, now)
+                        ProximityRegistry.publishLive(
+                            vin,
+                            ProximityRegistry.LiveState(
+                                ema = fsm.emaRssi,
+                                lastRssi = beacon.rssi,
+                                fsmState = fsm.currentState,
+                                lastSeenMs = now,
+                                lastAction = action,
+                                lastActionMs = if (action != null) now else null,
+                            ),
+                        )
+                        if (action != null && isActionAllowed(vin, action)) actionQueue.send(vin to action)
+                    }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -346,10 +423,22 @@ class ProximityService : Service() {
                     }
                 } ?: error("handshake timeout")
                 if (outcome is TeslaSession.Status.Failed) error("handshake: ${outcome.reason}")
+                if (outcome is TeslaSession.Status.Established &&
+                    outcome.statusEnum != Signatures.Session_Info_Status.SESSION_INFO_STATUS_OK
+                ) {
+                    error("car rejected this phone's key: ${outcome.statusEnum}")
+                }
 
-                when (action) {
+                val reply = when (action) {
                     ProximityFsm.Action.Unlock -> session.unlock()
                     ProximityFsm.Action.Lock -> session.lock()
+                }
+                // Hold the link until the car confirms, so we neither tear it down mid-command
+                // nor log success for a command the car rejected or never saw.
+                when (withTimeoutOrNull(ACK_TIMEOUT_MS) { reply.await() }) {
+                    true -> Unit
+                    false -> error("car rejected the command or the watchdog gave up on it")
+                    null -> error("no acknowledgement within ${ACK_TIMEOUT_MS / 1000}s")
                 }
             } finally {
                 session.stop()
@@ -366,9 +455,7 @@ class ProximityService : Service() {
             val now = System.currentTimeMillis()
             val beaconAge = now - lastBeaconAtMs.get()
             val motionAge = now - lastMotionAtMs.get()
-            val hasEverSeenBeacon = lastBeaconAtMs.get() > 0
-            // Wait until we've had at least one beacon (calibration grace) before considering idle.
-            if (hasEverSeenBeacon && beaconAge > IDLE_AFTER_MS && motionAge > IDLE_AFTER_MS) {
+            if (beaconAge > IDLE_AFTER_MS && motionAge > IDLE_AFTER_MS) {
                 pauseForMotion()
             }
         }
@@ -537,5 +624,10 @@ class ProximityService : Service() {
         private const val BEACON_TIMEOUT_MS = 30_000L
         private const val CONNECT_TIMEOUT_MS = 15_000L
         private const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        private const val ACK_TIMEOUT_MS = 5_000L
+        private const val LOCATION_RECHECK_MS = 10_000L
+
+        /** Set by [ProximityRegistry.refresh]: the start request came from the visible app. */
+        const val EXTRA_FROM_UI = "com.tkey.proximity.FROM_UI"
     }
 }
